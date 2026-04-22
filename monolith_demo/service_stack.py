@@ -15,6 +15,8 @@ from .joiner import ActionRecord, FeatureRecord, OnlineJoiner, TrainingExample
 from .kv import FeatureStore
 from .parameter_store import ParameterServer
 
+MAX_REQUEST_BODY_BYTES = 32_768
+
 
 @dataclass
 class ServiceMetrics:
@@ -230,29 +232,53 @@ class MonolithLocalStack:
         stack = self
 
         class Handler(BaseHTTPRequestHandler):
+            def _send_json(self, status_code: int, payload: dict[str, Any]) -> None:
+                self.send_response(status_code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+                )
+                self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+                self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.end_headers()
+                self.wfile.write(json.dumps(payload).encode("utf-8"))
+
             def do_POST(self) -> None:  # noqa: N802
-                content_length = int(self.headers.get("Content-Length", "0"))
+                try:
+                    content_length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json(400, {"error": "invalid Content-Length"})
+                    return
+
+                if content_length > MAX_REQUEST_BODY_BYTES:
+                    self._send_json(413, {"error": "request body too large"})
+                    return
+
                 raw_body = self.rfile.read(content_length)
-                payload = json.loads(raw_body or b"{}")
+                try:
+                    payload = json.loads(raw_body or b"{}")
+                except json.JSONDecodeError:
+                    self._send_json(400, {"error": "invalid JSON body"})
+                    return
+
                 try:
                     if self.path == "/recommend":
                         response = stack.recommend(payload)
                     elif self.path == "/action":
                         response = stack.record_action(payload)
                     else:
-                        self.send_error(404, "unknown endpoint")
+                        self._send_json(404, {"error": "unknown endpoint"})
                         return
                 except Exception as exc:  # pragma: no cover - surfaced in demo output
-                    self.send_response(500)
-                    self.send_header("Content-Type", "application/json")
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"error": str(exc)}).encode("utf-8"))
+                    self._send_json(500, {"error": str(exc)})
                     return
 
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps(response).encode("utf-8"))
+                self._send_json(200, response)
 
             def log_message(self, format: str, *args: object) -> None:  # noqa: A003
                 return
